@@ -23,6 +23,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "pulsar"
+        type: source
         settings:
           # The Pulsar topic used by the connector.
           # Type: string
@@ -143,6 +144,7 @@ pipelines:
     connectors:
       - id: example
         plugin: "pulsar"
+        type: destination
         settings:
           # The Pulsar topic used by the connector.
           # Type: string
