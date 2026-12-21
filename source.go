@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/apache/pulsar-client-go/pulsar"
 	"github.com/apache/pulsar-client-go/pulsar/log"
@@ -38,17 +39,33 @@ func (s *Source) Config() sdk.SourceConfig {
 	return &s.config
 }
 
+// NewSource returns the source wrapped in the SDK middleware.
+//
+// The source stays in passthrough mode (sdk.batch.size and sdk.batch.delay
+// default to 0), as in earlier releases. SDK v0.18 would otherwise default the
+// batch size to 100 and silently turn on read-ahead batching. Pinning the
+// defaults here also keeps connector.yaml and the README saying "0". Moving to
+// batching is a separate decision.
 func NewSource() sdk.Source {
-	return sdk.SourceWithMiddleware(&Source{})
+	s := &Source{}
+	batchSize, batchDelay := 0, time.Duration(0)
+	s.config.BatchSize = &batchSize
+	s.config.BatchDelay = &batchDelay
+
+	return sdk.SourceWithMiddleware(s)
 }
 
-func (s *Source) Open(ctx context.Context, pos opencdc.Position) (err error) {
+func (s *Source) Open(ctx context.Context, pos opencdc.Position) error {
+	if err := s.resolveSubscription(ctx, pos); err != nil {
+		return err
+	}
+
 	var logger log.Logger
 	if s.config.DisableLogging {
 		logger = log.DefaultNopLogger()
 	}
 
-	s.client, err = pulsar.NewClient(pulsar.ClientOptions{
+	client, err := pulsar.NewClient(pulsar.ClientOptions{
 		URL:                        s.config.URL,
 		ConnectionTimeout:          s.config.ConnectionTimeout,
 		OperationTimeout:           s.config.OperationTimeout,
@@ -68,18 +85,33 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) (err error) {
 	}
 	sdk.Logger(ctx).Debug().Msg("Created Pulsar client")
 
-	s.consumer, err = s.client.Subscribe(pulsar.ConsumerOptions{
+	consumer, err := subscribe(ctx, client, pulsar.ConsumerOptions{
 		Topic:                       s.config.Topic,
 		SubscriptionName:            s.config.SubscriptionName,
 		Type:                        pulsar.Exclusive,
 		SubscriptionInitialPosition: pulsar.SubscriptionPositionEarliest,
 	})
 	if err != nil {
-		s.client.Close()
+		// The SDK does not promise Teardown after a failed Open.
+		client.Close()
+
 		return fmt.Errorf("failed to create consumer: %w", err)
 	}
 	sdk.Logger(ctx).Debug().Msg("created pulsar consumer")
 
+	s.client = client
+	s.consumer = consumer
+
+	return nil
+}
+
+// resolveSubscription sets the subscription name from the position or, on the
+// first run, assigns a new one.
+//
+// Open runs it before touching the broker, so a bad position or a name
+// mismatch fails without leaving a client behind. The consumer needs the name:
+// Pulsar rejects an empty one.
+func (s *Source) resolveSubscription(ctx context.Context, pos opencdc.Position) error {
 	if pos != nil {
 		p, err := parsePosition(pos)
 		if err != nil {
@@ -104,7 +136,46 @@ func (s *Source) Open(ctx context.Context, pos opencdc.Position) (err error) {
 	return nil
 }
 
+// subscribe creates the consumer, returning as soon as ctx is done.
+//
+// client.Subscribe has no ctx parameter. It retries the lookup and subscribe
+// requests until the client's operation timeout (30 s unless operationTimeout
+// is set) and closing the client does not stop that loop, because the
+// connection pool keeps opening connections after Close. SDK v0.18 cancels the
+// Open ctx at Teardown and skips our Teardown if Open has not returned within
+// 30 s, so Open must not wait for Subscribe. The abandoned call finishes in
+// the background within the operation timeout; whatever it created is closed
+// there, unacked (invariant 1), and the client is closed with it.
+func subscribe(ctx context.Context, client pulsar.Client, opts pulsar.ConsumerOptions) (pulsar.Consumer, error) {
+	type result struct {
+		consumer pulsar.Consumer
+		err      error
+	}
+	done := make(chan result, 1)
+	go func() {
+		c, err := client.Subscribe(opts)
+		done <- result{c, err}
+	}()
+
+	select {
+	case r := <-done:
+		return r.consumer, r.err
+	case <-ctx.Done():
+		go func() {
+			if r := <-done; r.consumer != nil {
+				r.consumer.Close()
+			}
+			client.Close()
+		}()
+
+		return nil, fmt.Errorf("subscribe aborted: %w", ctx.Err())
+	}
+}
+
 func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
+	// Invariant 1: Read never acks. Receive only hands the message to Conduit;
+	// it is acked to Pulsar in Ack, after Conduit acked the record. Receive
+	// returns when ctx is cancelled.
 	msg, err := s.consumer.Receive(ctx)
 	if err != nil {
 		return opencdc.Record{}, fmt.Errorf("failed to receive message: %w", err)
@@ -142,6 +213,8 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 
 	sdk.Logger(ctx).Trace().Str("MessageID", msgID.String()).Msg("acked message")
 
+	// Invariant 1: a message is acked to Pulsar only here, after Conduit acked
+	// the record.
 	err = s.consumer.AckID(msgID)
 	if err != nil {
 		return fmt.Errorf("failed to ack message: %w", err)
@@ -150,6 +223,9 @@ func (s *Source) Ack(ctx context.Context, position opencdc.Position) error {
 }
 
 func (s *Source) Teardown(ctx context.Context) error {
+	// Invariant 1/3: Teardown never acks. Closing the consumer leaves every
+	// unacked message on the (exclusive) subscription, so Pulsar redelivers it
+	// on the next Open.
 	if s.consumer != nil {
 		s.consumer.Close()
 	}
