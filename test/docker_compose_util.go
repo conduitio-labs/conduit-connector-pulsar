@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -29,10 +30,22 @@ import (
 // named docker_compose_util.go so it stays close to the compose file, as it
 // abstracts the docker-compose defined ports
 
-const (
-	PulsarURL    = "pulsar://127.0.0.1:6650"
-	PulsarTLSURL = "pulsar+ssl://127.0.0.1:6651"
+// The ports can be overridden with PULSAR_PORT, PULSAR_TLS_PORT and
+// PULSAR_ADMIN_PORT (also read by docker-compose.yml), for running next to
+// another Pulsar.
+var (
+	PulsarURL    = "pulsar://127.0.0.1:" + envOr("PULSAR_PORT", "6650")
+	PulsarTLSURL = "pulsar+ssl://127.0.0.1:" + envOr("PULSAR_TLS_PORT", "6651")
+	adminURL     = "http://127.0.0.1:" + envOr("PULSAR_ADMIN_PORT", "8080")
 )
+
+func envOr(key, def string) string {
+	if v := os.Getenv(key); v != "" {
+		return v
+	}
+
+	return def
+}
 
 // SetupTopicName creates a new topic name for the test and deletes it if it
 // exists, so that the test can start from a clean slate.
@@ -49,8 +62,8 @@ func DeletePulsarTopic(is *is.I, topic string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second*10)
 	defer cancel() // Ensure resources are freed even in case of early return.
 	url := fmt.Sprintf(
-		"http://127.0.0.1:8080/admin/v2/persistent/public/default/%s?force=true",
-		topic)
+		"%s/admin/v2/persistent/public/default/%s?force=true",
+		adminURL, topic)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	is.NoErr(err)

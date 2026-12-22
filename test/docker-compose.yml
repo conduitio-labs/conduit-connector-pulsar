@@ -1,11 +1,10 @@
 services:
   pulsar:
-    container_name: pulsar
     image: apachepulsar/pulsar:3.1.2
     command: bin/pulsar standalone
     ports:
-      - '6650:6650'
-      - '8080:8080'
+      - '${PULSAR_PORT:-6650}:6650'
+      - '${PULSAR_ADMIN_PORT:-8080}:8080'
     healthcheck:
       test: >
         sh -c "/pulsar/bin/pulsar-admin brokers healthcheck &&
@@ -16,12 +15,11 @@ services:
       start_period: 100ms
 
   pulsar-tls:
-    container_name: pulsar_tls
     image: apachepulsar/pulsar:3.1.2
     command: bin/pulsar standalone --config /pulsar/certs/standalone.conf
     ports:
-      - '6651:6651'
-      - '8080:8080'
+      - '${PULSAR_TLS_PORT:-6651}:6651'
+      - '${PULSAR_ADMIN_PORT:-8080}:8080'
     healthcheck:
       test: >
         sh -c "/pulsar/bin/pulsar-admin brokers healthcheck &&
